@@ -2,6 +2,7 @@ import os
 import sqlite3
 from pathlib import Path
 import yaml
+import numpy as np
 import pandas as pd
 import streamlit as st
 from datetime import date, datetime, timedelta
@@ -117,6 +118,76 @@ def goal_progress(goals_df: pd.DataFrame):
 def date_input_default():
     return st.session_state.get("default_date", date.today())
 
+def build_monthly_series(metric_key: str, df_fin: pd.DataFrame, df_sp: pd.DataFrame, df_hl: pd.DataFrame) -> pd.Series:
+    if metric_key == "finanzas_balance":
+        if df_fin.empty:
+            return pd.Series(dtype=float)
+        monthly = df_fin.set_index("date")["amount"].resample("MS").sum()
+    elif metric_key == "deporte_km":
+        if df_sp.empty:
+            return pd.Series(dtype=float)
+        monthly = df_sp.set_index("date")["distance_km"].fillna(0).resample("MS").sum()
+    elif metric_key == "deporte_min":
+        if df_sp.empty:
+            return pd.Series(dtype=float)
+        monthly = df_sp.set_index("date")["duration_min"].fillna(0).resample("MS").sum()
+    elif metric_key == "salud_peso_prom":
+        if df_hl.empty:
+            return pd.Series(dtype=float)
+        monthly = df_hl.set_index("date")["weight_kg"].replace(0, np.nan).resample("MS").mean().dropna()
+    elif metric_key == "salud_sueno_prom":
+        if df_hl.empty:
+            return pd.Series(dtype=float)
+        monthly = df_hl.set_index("date")["sleep_hours"].replace(0, np.nan).resample("MS").mean().dropna()
+    else:
+        monthly = pd.Series(dtype=float)
+    return monthly.dropna().astype(float)
+
+def forecast_with_model(train: pd.Series, periods: int, model_name: str) -> np.ndarray:
+    values = train.values.astype(float)
+    if len(values) == 0:
+        return np.array([])
+    if model_name == "Naive (último valor)":
+        return np.repeat(values[-1], periods)
+    if model_name == "Promedio móvil (3 meses)":
+        base = values[-3:] if len(values) >= 3 else values
+        return np.repeat(base.mean(), periods)
+    if model_name == "Tendencia lineal":
+        x = np.arange(len(values))
+        m, b = np.polyfit(x, values, 1) if len(values) >= 2 else (0.0, values[-1])
+        fut_x = np.arange(len(values), len(values) + periods)
+        return m * fut_x + b
+    if model_name == "Naive estacional (12 meses)":
+        if len(values) >= 12:
+            season = values[-12:]
+            reps = int(np.ceil(periods / 12))
+            return np.tile(season, reps)[:periods]
+        return np.repeat(values[-1], periods)
+    return np.repeat(values[-1], periods)
+
+def evaluate_models(monthly: pd.Series, holdout_months: int = 6) -> pd.DataFrame:
+    models = [
+        "Naive (último valor)",
+        "Promedio móvil (3 meses)",
+        "Tendencia lineal",
+        "Naive estacional (12 meses)",
+    ]
+    if len(monthly) < holdout_months + 4:
+        return pd.DataFrame()
+    train = monthly.iloc[:-holdout_months]
+    test = monthly.iloc[-holdout_months:]
+    rows = []
+    for model in models:
+        pred = forecast_with_model(train, holdout_months, model)
+        actual = test.values.astype(float)
+        mae = float(np.mean(np.abs(actual - pred)))
+        denom = np.where(np.abs(actual) < 1e-9, np.nan, np.abs(actual))
+        mape = float(np.nanmean(np.abs((actual - pred) / denom)) * 100)
+        accuracy = float(max(0.0, 100 - (mape if np.isfinite(mape) else 100)))
+        rows.append({"Modelo": model, "MAE": mae, "MAPE_%": mape, "Asertividad_%": accuracy})
+    result = pd.DataFrame(rows).sort_values(by=["Asertividad_%", "MAE"], ascending=[False, True]).reset_index(drop=True)
+    return result
+
 # Init
 init_db()
 cfg = load_config()
@@ -124,8 +195,8 @@ cfg = load_config()
 st.title(APP_TITLE)
 st.caption("Registra en minutos; revisa tu tablero y el avance vs. metas (corto/mediano/largo).")
 
-tab_dashboard, tab_finance, tab_sport, tab_health, tab_goals = st.tabs(
-    ["Dashboard", "Finanzas", "Deporte", "Salud", "Objetivos"]
+tab_dashboard, tab_finance, tab_sport, tab_health, tab_goals, tab_forecast = st.tabs(
+    ["Dashboard", "Finanzas", "Deporte", "Salud", "Objetivos", "Estimaciones"]
 )
 
 # Load data for the whole app
@@ -323,6 +394,50 @@ with tab_dashboard:
     with colx3:
         st.download_button("Salud (CSV)", data=df_health.to_csv(index=False).encode("utf-8"),
                            file_name="salud.csv", mime="text/csv")
+
+with tab_forecast:
+    st.subheader("Estimaciones temporales (12 meses)")
+    st.caption("Compara modelos con simulación de los últimos 6 meses y selecciona el de mayor asertividad.")
+    metric_options = {
+        "Finanzas · Balance mensual": "finanzas_balance",
+        "Deporte · Km mensuales": "deporte_km",
+        "Deporte · Minutos mensuales": "deporte_min",
+        "Salud · Peso promedio mensual": "salud_peso_prom",
+        "Salud · Sueño promedio mensual": "salud_sueno_prom",
+    }
+    metric_label = st.selectbox("Variable consolidada por mes", list(metric_options.keys()))
+    monthly = build_monthly_series(metric_options[metric_label], df_finance, df_sport, df_health)
+
+    if monthly.empty or len(monthly) < 10:
+        st.warning("Necesitas al menos 10 meses con datos para ejecutar comparación y proyección.")
+    else:
+        st.line_chart(monthly.rename("histórico"))
+        eval_df = evaluate_models(monthly, holdout_months=6)
+        if eval_df.empty:
+            st.warning("No hay suficientes datos para simular los últimos 6 meses.")
+        else:
+            st.markdown("#### Comparación de modelos (backtesting 6 meses)")
+            st.dataframe(eval_df.style.format({"MAE": "{:,.2f}", "MAPE_%": "{:,.2f}", "Asertividad_%": "{:,.2f}"}))
+            best_model = eval_df.iloc[0]["Modelo"]
+            st.success(f"Modelo recomendado por mayor asertividad: **{best_model}**")
+
+            forecast_vals = forecast_with_model(monthly, 12, best_model)
+            future_index = pd.date_range(monthly.index[-1] + pd.offsets.MonthBegin(1), periods=12, freq="MS")
+            forecast_series = pd.Series(forecast_vals, index=future_index, name="estimación")
+            combined = pd.concat([
+                monthly.rename("histórico"),
+                forecast_series
+            ], axis=0)
+            st.markdown("#### Proyección a futuro (12 meses)")
+            st.line_chart(combined)
+            out_df = pd.DataFrame({"mes": forecast_series.index.strftime("%Y-%m"), "estimacion": forecast_series.values})
+            st.dataframe(out_df.style.format({"estimacion": "{:,.2f}"}))
+            st.download_button(
+                "Descargar estimación (CSV)",
+                data=out_df.to_csv(index=False).encode("utf-8"),
+                file_name="estimacion_12_meses.csv",
+                mime="text/csv",
+            )
 
 st.sidebar.header("Opciones")
 default_date = st.sidebar.date_input("Fecha por defecto para formularios", value=date.today())
